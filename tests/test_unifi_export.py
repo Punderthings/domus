@@ -81,9 +81,29 @@ CLIENTS = [
         "is_wired": False,
         "signal": -61,
         "essid": "home",
+        "dev_cat": 44,
+        "dev_family": 9,
+        "dev_id": 4405,
+        "dev_vendor": 7,
+        "os_name": 24,
     },
-    {"mac": "aa:bb:cc:00:00:02", "name": "Printer", "ip": "192.168.1.30", "is_wired": True},
+    {
+        "mac": "aa:bb:cc:00:00:02",
+        "name": "Printer",
+        "ip": "192.168.1.30",
+        "is_wired": True,
+        "dev_cat": 999,  # not in the table
+        "dev_vendor": 7,
+    },
 ]
+FINGERPRINTS: dict[str, Any] = {
+    "dev_ids": {"4405": {"name": "iPhone 15"}, "1": {"name": "Unused"}},
+    "dev_type_ids": {"44": "Smartphone", "2": "Router"},
+    "family_ids": {"9": {"display_name": "Handheld"}},
+    "vendor_ids": {"7": "Apple"},
+    "os_name_ids": {"24": "iOS"},
+    "os_class_ids": {"15": "Apple iOS"},
+}
 KNOWN = [
     {"mac": "aa:bb:cc:00:00:01", "name": "Phone", "use_fixedip": True, "fixed_ip": "192.168.1.20"},
     {"mac": "aa:bb:cc:00:00:09", "name": "Old laptop"},
@@ -109,13 +129,14 @@ def console_routes() -> dict[tuple[str, str], Any]:
         ("GET", STA): ok([dict(c) for c in CLIENTS]),
         ("GET", USERS): ok([dict(c) for c in KNOWN]),
         ("GET", DEVICES): ok([dict(d) for d in DEVICE_LIST]),
+        ("GET", ue.FINGERPRINT_PATH): ue.Response(200, {}, json.dumps(FINGERPRINTS).encode()),
     }
 
 
 @pytest.fixture(autouse=True)
 def _no_home_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never read the real ~/unifi.txt."""
-    monkeypatch.setattr(ue, "DEFAULT_CREDENTIALS", tmp_path / "absent-unifi.txt")
+    """Never read the real ~/.config/unifi_export.yml."""
+    monkeypatch.setattr(ue, "DEFAULT_CONFIG", tmp_path / "absent-unifi_export.yml")
 
 
 # ---------------------------------------------------------------------------
@@ -178,30 +199,60 @@ def test_ipv4_mapped_private_is_local() -> None:
 # Credentials
 
 
-def test_parse_credentials() -> None:
+def test_parse_yaml_config() -> None:
     creds = ue.parse_credentials(
-        f"# comment\n\nhost = 192.168.1.1\nUsername=admin\npassword = {PASSWORD}\n"
-        "fingerprint = aa:bb\n",
+        "---\n# comment\n\nhost: 192.168.1.1   # the UDM\nUsername: admin\n"
+        f"password: {PASSWORD}\nfingerprint: 3A:5F:00\n",
         "f",
     )
     assert creds.host == "192.168.1.1"
     assert creds.username == "admin"
     assert creds.password == PASSWORD
-    assert creds.fingerprint == "aa:bb"
+    assert creds.fingerprint == "3A:5F:00"
     assert PASSWORD not in repr(creds)
 
 
-def test_password_with_equals_sign_kept_whole() -> None:
-    creds = ue.parse_credentials("password = a=b=c\n", "f")
-    assert creds.password == "a=b=c"  # noqa: S105 - a test value
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("a=b:c", "a=b:c"),
+        ("pass#word", "pass#word"),  # "#" without a space before it is not a comment
+        ("abc  # comment", "abc"),
+        ('"has # hash and: colon "', "has # hash and: colon "),
+        ('"esc \\"q\\" \\\\ \\u00e9"  # c', 'esc "q" \\ \u00e9'),
+        ("'it''s'", "it's"),
+        ("'single # kept' # comment", "single # kept"),
+        ("", None),
+        ("# only a comment", None),
+    ],
+)
+def test_yaml_scalars(value: str, expected: str | None) -> None:
+    assert ue.parse_credentials(f"password: {value}\n", "f").password == expected
 
 
-@pytest.mark.parametrize("line", [PASSWORD, "token = x"])
-def test_bad_credential_line_not_echoed(line: str) -> None:
+@pytest.mark.parametrize(
+    "line",
+    [
+        PASSWORD,  # a bare password with no key
+        "token: x",  # unknown key
+        "username = a",  # the old key = value format
+        "  password: indented",
+        "password: [a, b]",
+        "password: |",
+        "password: &anchor x",
+        'password: "unterminated',
+        "password: 'unterminated",
+        '"password": quoted key',
+        'password: "a" trailing',
+        "username: again",
+    ],
+)
+def test_bad_config_line_not_echoed(line: str) -> None:
     with pytest.raises(ue.UniFiError) as info:
-        ue.parse_credentials(f"username = a\n{line}\n", "creds.txt")
+        ue.parse_credentials(f"username: a\n{line}\n", "creds.yml")
     assert "line 2" in str(info.value)
-    assert line not in str(info.value)
+    assert PASSWORD not in str(info.value)
+    assert line.strip() not in str(info.value)
 
 
 def test_missing_optional_credentials_file(tmp_path: Path) -> None:
@@ -216,8 +267,8 @@ def test_missing_required_credentials_file(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
 def test_open_permissions_warn(tmp_path: Path) -> None:
-    path = tmp_path / "unifi.txt"
-    path.write_text("username = a\n")
+    path = tmp_path / "unifi_export.yml"
+    path.write_text("username: a\n")
     warnings: list[str] = []
     path.chmod(0o644)
     ue.load_credentials(path, required=True, warn=warnings.append)
@@ -572,8 +623,8 @@ def test_column_order() -> None:
 
 
 def write_creds(tmp_path: Path, extra: str = "") -> Path:
-    path = tmp_path / "unifi.txt"
-    path.write_text(f"host = 192.168.1.1\nusername = admin\npassword = {PASSWORD}\n{extra}")
+    path = tmp_path / "unifi_export.yml"
+    path.write_text(f"host: 192.168.1.1\nusername: admin\npassword: {PASSWORD}\n{extra}")
     path.chmod(0o600)
     return path
 
@@ -608,7 +659,7 @@ class Harness:
 
 
 def test_main_csv_to_file(tmp_path: Path) -> None:
-    creds = write_creds(tmp_path, f"fingerprint = {ue.format_fingerprint(CERT_SHA)}\n")
+    creds = write_creds(tmp_path, f'fingerprint: "{ue.format_fingerprint(CERT_SHA)}"\n')
     out = tmp_path / "out.csv"
     h = Harness()
     assert h.run("--credentials", str(creds), "--output", str(out)) == 0
@@ -715,7 +766,7 @@ def test_main_usage_errors(tmp_path: Path, args: list[str], message: str) -> Non
 
 def test_main_needs_host(tmp_path: Path) -> None:
     creds = tmp_path / "c.txt"
-    creds.write_text("username = a\n")
+    creds.write_text("username: a\n")
     creds.chmod(0o600)
     h = Harness()
     assert h.run("--credentials", str(creds)) == 1
@@ -755,3 +806,192 @@ def test_main_connection_error_mentions_hops(tmp_path: Path) -> None:
 def test_tls_options_are_exclusive(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         Harness().run("--insecure", "--fingerprint", CERT_SHA)
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint names and the code mapping
+
+
+def fp_client(routes: dict[tuple[str, str], Any] | None = None) -> Any:
+    return ue.UniFiClient(FakeTransport(routes if routes is not None else console_routes()))
+
+
+def test_fingerprint_tables() -> None:
+    tables = fp_client().fingerprint_tables()
+    assert tables["dev_ids"] == {"4405": "iPhone 15", "1": "Unused"}
+    assert tables["family_ids"] == {"9": "Handheld"}
+    assert "os_class_ids" not in tables  # not one of the mapped fields
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": FINGERPRINTS},
+        {"data": [FINGERPRINTS]},
+        [FINGERPRINTS],
+        {"dev_cat_ids": {"44": "Smartphone"}},  # older key spelling
+    ],
+)
+def test_fingerprint_table_shapes(body: Any) -> None:
+    routes = {("GET", ue.FINGERPRINT_PATH): ue.Response(200, {}, json.dumps(body).encode())}
+    tables = fp_client(routes).fingerprint_tables()
+    assert "Smartphone" in {name for table in tables.values() for name in table.values()}
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (ue.Response(404, {}, b""), "HTTP 404"),
+        (ue.Response(200, {}, b"<html>"), "not JSON"),
+        (ue.Response(200, {}, b'"text"'), "unexpected"),
+        (ue.Response(200, {}, b'{"dev_ids": {"1": {"id": 1}}, "other": {}}'), "no fingerprint"),
+    ],
+)
+def test_fingerprint_table_errors(response: Any, message: str) -> None:
+    routes = {("GET", ue.FINGERPRINT_PATH): response}
+    with pytest.raises(ue.UniFiError, match=message):
+        fp_client(routes).fingerprint_tables()
+
+
+def test_apply_fingerprint_names() -> None:
+    tables = fp_client().fingerprint_tables()
+    records: list[dict[str, Any]] = [
+        dict(CLIENTS[0]),
+        dict(CLIENTS[1]),
+        {"mac": "x", "dev_id": 4405, "dev_id_override": "1", "os_name": None, "dev_cat": True},
+        {"mac": "y", "dev_cat": 44.0, "dev_family": ""},
+        dict(DEVICE_LIST[0]),
+    ]
+    mapping = ue.apply_fingerprint_names(records, tables)
+    first = records[0]
+    assert first["dev_cat_name"] == "Smartphone"
+    assert first["dev_family_name"] == "Handheld"
+    assert first["dev_id_name"] == "iPhone 15"
+    assert first["dev_vendor_name"] == "Apple"
+    assert first["os_name_name"] == "iOS"
+    assert "dev_cat_name" not in records[1]  # unknown code: no name column
+    assert records[1]["dev_vendor_name"] == "Apple"
+    assert records[2]["dev_id_override_name"] == "Unused"
+    assert "dev_cat_name" not in records[2]  # booleans are not codes
+    assert records[3]["dev_cat_name"] == "Smartphone"
+    assert not any(k.endswith("_name") for k in records[4])
+    assert mapping == {
+        "dev_cat": {"44": "Smartphone", "999": None},
+        "dev_family": {"9": "Handheld"},
+        "dev_id": {"4405": "iPhone 15"},
+        "dev_vendor": {"7": "Apple"},
+        "os_name": {"24": "iOS"},
+        "dev_id_override": {"1": "Unused"},
+    }
+    assert list(mapping["dev_cat"]) == ["44", "999"]
+
+
+def test_mapping_codes_sorted_numerically() -> None:
+    tables = {"dev_type_ids": {"10": "Ten", "9": "Nine"}}
+    records: list[dict[str, Any]] = [{"dev_cat": 10}, {"dev_cat": "abc"}, {"dev_cat": 9}]
+    assert list(ue.apply_fingerprint_names(records, tables)["dev_cat"]) == ["9", "10", "abc"]
+
+
+def test_write_mapping_csv() -> None:
+    out = io.StringIO()
+    ue.write_mapping_csv(
+        {"os_name": {"24": "iOS"}, "dev_cat": {"44": "Smartphone", "999": None, "5": "=bad"}},
+        out,
+    )
+    assert out.getvalue().splitlines() == [
+        "field,id,name",
+        "dev_cat,44,Smartphone",
+        "dev_cat,999,",
+        "dev_cat,5,'=bad",
+        "os_name,24,iOS",
+    ]
+
+
+def test_default_mapping_path() -> None:
+    assert ue.default_mapping_path(Path("out/unifi.csv")) == Path("out/unifi-dev-mapping.csv")
+
+
+def test_preferred_columns_end_with_uplink_fields() -> None:
+    assert ue.PREFERRED_COLUMNS[-4:] == (
+        "fixed_ip",
+        "last_ip",
+        "last_uplink_name",
+        "last_uplink_mac",
+    )
+    row = {"zeta": 1, "last_uplink_mac": 2, "fixed_ip": 3, "mac": 4}
+    assert ue.column_order([row]) == ["mac", "fixed_ip", "last_uplink_mac", "zeta"]
+
+
+def test_main_csv_writes_mapping_file(tmp_path: Path) -> None:
+    out = tmp_path / "unifi.csv"
+    h = Harness()
+    assert h.run("--config", str(write_creds(tmp_path)), "--insecure", "--output", str(out)) == 0
+    rows = list(csv.DictReader(out.read_text().splitlines()))
+    assert rows[0]["dev_cat"] == "44"
+    assert rows[0]["dev_cat_name"] == "Smartphone"
+    assert rows[0]["os_name_name"] == "iOS"
+    assert rows[1]["dev_cat_name"] == ""
+    header = list(rows[0])
+    assert header.index("dev_cat_name") == header.index("dev_cat") + 1
+    mapping_file = tmp_path / "unifi-dev-mapping.csv"
+    lines = mapping_file.read_text().splitlines()
+    assert lines[0] == "field,id,name"
+    assert "dev_cat,44,Smartphone" in lines
+    assert "dev_cat,999," in lines
+    if os.name == "posix":
+        assert mapping_file.stat().st_mode & 0o777 == 0o600
+    assert str(mapping_file) in h.stderr.getvalue()
+
+
+def test_main_csv_mapping_output_option(tmp_path: Path) -> None:
+    mapping_file = tmp_path / "codes.csv"
+    h = Harness()
+    code = h.run(
+        "--config", str(write_creds(tmp_path)), "--insecure",
+        "--mapping-output", str(mapping_file),
+    )  # fmt: skip
+    assert code == 0
+    assert "dev_cat_name" in h.stdout.getvalue()
+    assert mapping_file.read_text().startswith("field,id,name\n")
+
+
+def test_main_csv_stdout_without_mapping_path(tmp_path: Path) -> None:
+    h = Harness()
+    assert h.run("--config", str(write_creds(tmp_path)), "--insecure") == 0
+    assert "--mapping-output" in h.stderr.getvalue()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["unifi_export.yml"]
+
+
+def test_main_json_includes_dev_mapping(tmp_path: Path) -> None:
+    h = Harness()
+    code = h.run("--config", str(write_creds(tmp_path)), "--insecure", "--format", "json")
+    assert code == 0
+    document = json.loads(h.stdout.getvalue())
+    assert document["dev_mapping"]["dev_cat"] == {"44": "Smartphone", "999": None}
+    assert document["records"][0]["dev_id_name"] == "iPhone 15"
+
+
+@pytest.mark.parametrize(
+    "failure", [ue.Response(404, {}, b""), TimeoutError("timed out")], ids=["404", "timeout"]
+)
+def test_main_without_fingerprint_table(tmp_path: Path, failure: Any) -> None:
+    routes = console_routes()
+    routes[("GET", ue.FINGERPRINT_PATH)] = failure
+    h = Harness(routes)
+    code = h.run("--config", str(write_creds(tmp_path)), "--insecure", "--format", "json")
+    assert code == 0
+    assert "fingerprint names not added" in h.stderr.getvalue()
+    document = json.loads(h.stdout.getvalue())
+    assert "dev_mapping" not in document
+    assert "dev_cat_name" not in document["records"][0]
+
+
+def test_main_mapping_output_needs_csv(tmp_path: Path) -> None:
+    h = Harness()
+    code = h.run(
+        "--config", str(write_creds(tmp_path)), "--format", "json",
+        "--mapping-output", str(tmp_path / "m.csv"),
+    )  # fmt: skip
+    assert code == 1
+    assert "--mapping-output" in h.stderr.getvalue()
+    assert h.transport.sent == []
