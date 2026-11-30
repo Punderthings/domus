@@ -12,7 +12,15 @@ out):
 - clients: devices connected right now (``stat/sta``), and with
   ``--include-offline`` every client the console remembers (``rest/user``);
 - devices: UniFi gear adopted by the console, such as switches and access points
-  (``stat/device``).
+  (``stat/device``);
+- the console's device fingerprint table (``/proxy/network/v2/api/fingerprint_devices/0``),
+  used to name the numeric ``dev_cat``, ``dev_family``, ``dev_id``, ``dev_id_override``,
+  ``dev_vendor``, and ``os_name`` codes on client records. Each code gets a computed
+  ``<field>_name`` column (``dev_cat_name = "Smartphone"``), and the codes seen in the
+  export are written as a mapping: a separate CSV file (``--mapping-output``, by default
+  next to ``--output`` as ``<name>-dev-mapping.csv``), or a ``dev_mapping`` object in
+  JSON output. This endpoint is undocumented; if the console does not serve it, the
+  export still runs, without names.
 
 Every field the API returns is kept. Nested values are flattened into dotted CSV
 columns (``uplink.ip``); lists are written as JSON text. Fields that hold secrets
@@ -35,14 +43,18 @@ TLS: a UniFi console normally uses a self-signed certificate. Pin it with
 ``--fingerprint`` (run ``--show-fingerprint`` once to see it), give a CA with
 ``--ca-file``, or, if you must, skip verification with ``--insecure``.
 
-Credentials come from ``--username``/``--password``, or from a credentials file
-(default ``~/unifi.txt``) of ``key = value`` lines::
+Credentials come from ``--username``/``--password``, or from a YAML config file
+(default ``~/.config/unifi_export.yml``) of top-level ``key: value`` pairs::
 
-    # ~/unifi.txt (chmod 600)
-    host = 192.168.1.1
-    username = export-bot
-    password = correct horse battery staple
-    fingerprint = 3a:5f:...:9c
+    # ~/.config/unifi_export.yml (chmod 600)
+    host: 192.168.1.1
+    username: export-bot
+    password: "correct horse battery staple"
+    fingerprint: "3A:5F:...:9C"
+
+Only that flat subset of YAML is read (plain, single-, or double-quoted scalars and
+``#`` comments), so no YAML library is needed. Quote a password that contains ``#``,
+``:``, or leading or trailing spaces.
 
 If no password is found and a terminal is attached, the script prompts for one.
 Passwords are never printed or logged.
@@ -51,6 +63,7 @@ Usage::
 
     uv run python scripts/unifi_export.py --show-fingerprint --host 192.168.1.1
     uv run python scripts/unifi_export.py --format csv --output unifi.csv
+    # also writes unifi-dev-mapping.csv
     uv run python scripts/unifi_export.py --kind clients --include-offline --format json
 
 Exit status: 0 on success, 1 on any error, 2 on a usage error.
@@ -79,7 +92,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Protocol, cast
 
-DEFAULT_CREDENTIALS = Path("~") / "unifi.txt"
+DEFAULT_CONFIG = Path("~") / ".config" / "unifi_export.yml"
 DEFAULT_PORT = 443
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_HOPS = 1
@@ -90,6 +103,20 @@ USER_AGENT = "unifi-export (local)"
 LOGIN_PATH = "/api/auth/login"
 LOGOUT_PATH = "/api/auth/logout"
 NETWORK_API = "/proxy/network/api"
+FINGERPRINT_PATH = "/proxy/network/v2/api/fingerprint_devices/0"
+
+# Fingerprint code fields on client records, and the fingerprint table keys that name
+# them (newer and older spellings). Each gets a computed "<field>_name" column.
+FINGERPRINT_FIELDS: dict[str, tuple[str, ...]] = {
+    "dev_cat": ("dev_type_ids", "dev_cat_ids"),
+    "dev_family": ("family_ids", "dev_family_ids"),
+    "dev_id": ("dev_ids",),
+    "dev_id_override": ("dev_ids",),
+    "dev_vendor": ("vendor_ids", "dev_vendor_ids"),
+    "os_name": ("os_name_ids",),
+}
+NAME_SUFFIX = "_name"
+MAPPING_COLUMNS = ("field", "id", "name")
 
 CREDENTIAL_KEYS = frozenset({"host", "username", "password", "fingerprint"})
 REDACTED = "[REDACTED]"
@@ -116,6 +143,10 @@ PREFERRED_COLUMNS = (
     "is_wired",
     "first_seen",
     "last_seen",
+    "fixed_ip",
+    "last_ip",
+    "last_uplink_name",
+    "last_uplink_mac",
 )
 LOCAL_IPV4 = tuple(
     ipaddress.IPv4Network(n)
@@ -199,22 +230,89 @@ def check_file_permissions(path: Path, warn: Callable[[str], None]) -> None:
         warn(f"warning: {path} is owned by another user")
 
 
+_YAML_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:(?:\s+|$)(.*)")
+
+
+def _yaml_scalar(text: str) -> str | None:
+    """Parse one YAML flow scalar with an optional trailing comment; None if malformed."""
+    text = text.strip()
+    if text.startswith('"'):
+        end = 1
+        while end < len(text):
+            if text[end] == "\\":
+                end += 2
+                continue
+            if text[end] == '"':
+                break
+            end += 1
+        rest = text[end + 1 :].strip()
+        if end >= len(text) or (rest and not rest.startswith("#")):
+            return None
+        try:
+            value: Any = json.loads(text[: end + 1])
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, str) else None
+    if text.startswith("'"):
+        chars: list[str] = []
+        end = 1
+        while end < len(text):
+            if text[end] == "'":
+                if text[end + 1 : end + 2] == "'":
+                    chars.append("'")
+                    end += 2
+                    continue
+                break
+            chars.append(text[end])
+            end += 1
+        rest = text[end + 1 :].strip()
+        if end >= len(text) or (rest and not rest.startswith("#")):
+            return None
+        return "".join(chars)
+    # A plain scalar ends at " #"; a value starting with "#" is a comment (empty value).
+    if text.startswith("#"):
+        return ""
+    cut = text.find(" #")
+    plain = (text if cut < 0 else text[:cut]).strip()
+    if plain[:1] in ("[", "{", "&", "*", "!", "|", ">", "%", "@", "`"):
+        return None
+    return plain
+
+
 def parse_credentials(text: str, source: str) -> Credentials:
-    """Parse ``key = value`` lines; blank lines and ``#`` comments are ignored."""
+    """Parse a flat YAML mapping of ``key: value`` pairs.
+
+    Only top-level string scalars are read; nesting, lists, anchors, and block
+    scalars are refused. Errors give the line number but never echo the line,
+    which may hold a password.
+    """
     values: dict[str, str] = {}
     for number, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
             continue
-        key, sep, value = line.partition("=")
-        key = key.strip().lower()
-        if not sep or key not in CREDENTIAL_KEYS:
-            # Never echo the line itself: it may be a password typed without its key.
+        match = _YAML_KEY.fullmatch(line)
+        if match is None or line[:1].isspace():
             raise UniFiError(
-                f"{source} line {number}: expected 'key = value' with key one of "
+                f"{source} line {number}: expected a top-level 'key: value' pair "
+                f"with key one of {', '.join(sorted(CREDENTIAL_KEYS))}"
+            )
+        key = match.group(1).lower()
+        if key not in CREDENTIAL_KEYS:
+            raise UniFiError(
+                f"{source} line {number}: unknown key; expected one of "
                 f"{', '.join(sorted(CREDENTIAL_KEYS))}"
             )
-        values[key] = value.strip()
+        if key in values:
+            raise UniFiError(f"{source} line {number}: {key} is given twice")
+        value = _yaml_scalar(match.group(2))
+        if value is None:
+            raise UniFiError(
+                f"{source} line {number}: the value for {key} is not a plain or quoted "
+                "string; put it in double quotes"
+            )
+        values[key] = value
     return Credentials(
         host=values.get("host") or None,
         username=values.get("username") or None,
@@ -228,7 +326,7 @@ def load_credentials(path: Path, *, required: bool, warn: Callable[[str], None])
     path = path.expanduser()
     if not path.exists():
         if required:
-            raise UniFiError(f"credentials file {path} does not exist")
+            raise UniFiError(f"config file {path} does not exist")
         return Credentials()
     check_file_permissions(path, warn)
     try:
@@ -595,9 +693,111 @@ class UniFiClient:
     def devices(self, site: str) -> list[dict[str, Any]]:
         return self.get_data(self._site_path(site, "stat/device"))
 
+    def fingerprint_tables(self) -> dict[str, dict[str, str]]:
+        """Read the console's fingerprint table: ``{table key: {id: name}}``.
+
+        The v2 endpoint is undocumented, so the shape is read loosely: each table
+        maps an id to a name string or to an object with ``name`` or ``display_name``,
+        and a ``data`` wrapper is tolerated. Raises UniFiError if nothing usable is found.
+        """
+        response = self._send("GET", FINGERPRINT_PATH)
+        if response.status != 200:
+            raise UniFiError(f"{FINGERPRINT_PATH}: HTTP {response.status}")
+        try:
+            parsed: Any = json.loads(response.body)
+        except UnicodeDecodeError, json.JSONDecodeError:
+            raise UniFiError(f"{FINGERPRINT_PATH}: response is not JSON") from None
+        if isinstance(parsed, dict) and "data" in parsed:
+            parsed = cast(dict[str, Any], parsed)["data"]
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = cast(list[Any], parsed)[0]
+        if not isinstance(parsed, dict):
+            raise UniFiError(f"{FINGERPRINT_PATH}: unexpected response shape")
+        document = cast(dict[str, Any], parsed)
+        wanted = {key for keys in FINGERPRINT_FIELDS.values() for key in keys}
+        tables = {key: _id_names(document[key]) for key in wanted if key in document}
+        tables = {key: table for key, table in tables.items() if table}
+        if not tables:
+            raise UniFiError(f"{FINGERPRINT_PATH}: no fingerprint tables in the response")
+        return tables
+
+
+def _id_names(value: Any) -> dict[str, str]:
+    """Turn one fingerprint table into ``{id: name}``, skipping entries without a name."""
+    if not isinstance(value, dict):
+        return {}
+    names: dict[str, str] = {}
+    for key, entry in cast(dict[str, Any], value).items():
+        name: Any = entry
+        if isinstance(entry, dict):
+            fields = cast(dict[str, Any], entry)
+            name = fields.get("name") or fields.get("display_name")
+        if isinstance(name, str) and name.strip():
+            names[str(key)] = name.strip()
+    return names
+
 
 # ---------------------------------------------------------------------------
 # Shaping and writing records
+
+
+def _fingerprint_code(value: Any) -> str | None:
+    """A fingerprint code as the table key it would have, or None when absent."""
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value) if isinstance(value, int | str) else None
+
+
+def _lookup(tables: Mapping[str, Mapping[str, str]], field_name: str, code: str) -> str | None:
+    for key in FINGERPRINT_FIELDS[field_name]:
+        name = tables.get(key, {}).get(code)
+        if name is not None:
+            return name
+    return None
+
+
+def apply_fingerprint_names(
+    records: Sequence[dict[str, Any]], tables: Mapping[str, Mapping[str, str]]
+) -> dict[str, dict[str, str | None]]:
+    """Add ``<field>_name`` to each record and return the mapping of codes seen.
+
+    The mapping is ``{field: {code: name}}`` for every code that appears in the
+    records, with ``None`` as the name of a code the table does not know.
+    """
+    mapping: dict[str, dict[str, str | None]] = {}
+    for record in records:
+        for field_name in FINGERPRINT_FIELDS:
+            code = _fingerprint_code(record.get(field_name))
+            if code is None:
+                continue
+            name = _lookup(tables, field_name, code)
+            mapping.setdefault(field_name, {})[code] = name
+            if name is not None:
+                record[field_name + NAME_SUFFIX] = name
+    return {
+        field_name: dict(sorted(codes.items(), key=lambda item: _code_sort_key(item[0])))
+        for field_name, codes in mapping.items()
+    }
+
+
+def _code_sort_key(code: str) -> tuple[int, int, str]:
+    return (0, int(code), "") if code.isdigit() else (1, 0, code)
+
+
+def write_mapping_csv(mapping: Mapping[str, Mapping[str, str | None]], out: IO[str]) -> None:
+    """Write the code-to-name mapping as ``field,id,name`` rows."""
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(MAPPING_COLUMNS)
+    for field_name in FINGERPRINT_FIELDS:
+        for code, name in mapping.get(field_name, {}).items():
+            writer.writerow([field_name, csv_cell(code), csv_cell(name)])
+
+
+def default_mapping_path(output: Path) -> Path:
+    """``unifi.csv`` -> ``unifi-dev-mapping.csv``, in the same directory."""
+    return output.with_name(f"{output.stem}-dev-mapping.csv")
 
 
 def redact(value: Any) -> Any:
@@ -661,12 +861,20 @@ def write_csv(records: Sequence[Mapping[str, Any]], out: IO[str]) -> None:
         writer.writerow([csv_cell(row.get(c)) for c in columns])
 
 
-def write_json(records: Sequence[Mapping[str, Any]], out: IO[str], *, console: str) -> None:
-    document = {
+def write_json(
+    records: Sequence[Mapping[str, Any]],
+    out: IO[str],
+    *,
+    console: str,
+    mapping: Mapping[str, Mapping[str, str | None]] | None = None,
+) -> None:
+    document: dict[str, Any] = {
         "generated_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         "console": console,
         "records": list(records),
     }
+    if mapping is not None:
+        document["dev_mapping"] = mapping
     json.dump(document, out, indent=2, sort_keys=True, ensure_ascii=False)
     out.write("\n")
 
@@ -710,18 +918,21 @@ def build_parser() -> argparse.ArgumentParser:
             "as CSV or JSON. Talks only to the console's private IP address."
         )
     )
-    parser.add_argument("--host", help="console IP address (or 'host' in the credentials file)")
+    parser.add_argument("--host", help="console IP address (or 'host' in the config file)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="HTTPS port (443)")
     parser.add_argument("--username", help="local console account")
     parser.add_argument(
         "--password",
-        help="password; prefer the credentials file or the prompt, since command lines "
+        help="password; prefer the config file or the prompt, since command lines "
         "can be seen by other users and saved in shell history",
     )
     parser.add_argument(
+        "--config",
         "--credentials",
+        dest="config",
         type=Path,
-        help=f"credentials file of 'key = value' lines (default {DEFAULT_CREDENTIALS})",
+        help="YAML config file with host, username, password, and fingerprint "
+        f"(default {DEFAULT_CONFIG})",
     )
     tls = parser.add_mutually_exclusive_group()
     tls.add_argument("--fingerprint", help="pin the console's SHA-256 certificate fingerprint")
@@ -754,6 +965,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("csv", "json"), default="csv")
     parser.add_argument("--output", type=Path, help="file to write (default: standard output)")
     parser.add_argument(
+        "--mapping-output",
+        type=Path,
+        help="CSV file for the fingerprint code mapping (CSV format only; default: "
+        "<output>-dev-mapping.csv next to --output)",
+    )
+    parser.add_argument(
         "--no-redact", action="store_true", help="keep secret fields such as device auth keys"
     )
     parser.add_argument(
@@ -784,7 +1001,7 @@ def _describe_connection_error(exc: Exception, address: str, max_hops: int) -> s
         return (
             f"cannot verify the console's certificate ({exc.verify_message}). UniFi consoles "
             "usually use a self-signed certificate: run with --show-fingerprint, check the "
-            "value, then pass it with --fingerprint (or put it in the credentials file)."
+            "value, then pass it with --fingerprint (or put it in the config file)."
         )
     if not isinstance(exc, ssl.SSLError):
         return (
@@ -817,12 +1034,14 @@ def main(
             raise UniFiError("--max-hops must be between 1 and 255")
         if not 0 < args.port < 65536:
             raise UniFiError("--port must be between 1 and 65535")
-        creds_path: Path = args.credentials or DEFAULT_CREDENTIALS
-        creds = load_credentials(creds_path, required=args.credentials is not None, warn=warn)
+        if args.mapping_output is not None and args.format != "csv":
+            raise UniFiError("--mapping-output applies to CSV; JSON includes dev_mapping")
+        creds_path: Path = args.config or DEFAULT_CONFIG
+        creds = load_credentials(creds_path, required=args.config is not None, warn=warn)
 
         host = args.host or creds.host
         if not host:
-            raise UniFiError("give the console's IP address with --host or in the credentials file")
+            raise UniFiError("give the console's IP address with --host or in the config file")
         address = parse_console_address(host)
         target_text = address
 
@@ -866,10 +1085,17 @@ def main(
             records = collect(
                 client, sites=args.site, kind=args.kind, include_offline=args.include_offline
             )
+            tables: dict[str, dict[str, str]] | None = None
+            try:
+                tables = client.fingerprint_tables()
+            except (UniFiError, OSError, http.client.HTTPException) as exc:
+                # The export itself succeeded; names are a bonus from an undocumented API.
+                warn(f"warning: device fingerprint names not added: {exc}")
         finally:
             client.logout()
             transport.close()
 
+        mapping = apply_fingerprint_names(records, tables) if tables is not None else None
         if not args.no_redact:
             records = [redact(r) for r in records]
         target = open_output(args.output) if args.output else out
@@ -877,10 +1103,20 @@ def main(
             if args.format == "csv":
                 write_csv(records, target)
             else:
-                write_json(records, target, console=address)
+                write_json(records, target, console=address, mapping=mapping)
         finally:
             if target is not out:
                 target.close()
+        if args.format == "csv" and mapping is not None:
+            mapping_path = args.mapping_output or (
+                default_mapping_path(args.output) if args.output else None
+            )
+            if mapping_path is None:
+                warn("note: give --output or --mapping-output to also write the code mapping")
+            else:
+                with open_output(mapping_path) as mapping_out:
+                    write_mapping_csv(mapping, mapping_out)
+                warn(f"wrote the fingerprint code mapping to {mapping_path}")
         counts = {k: sum(1 for r in records if r["_kind"] == k) for k in ("client", "device")}
         warn(f"exported {counts['client']} clients and {counts['device']} devices")
         return 0
